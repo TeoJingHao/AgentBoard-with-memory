@@ -31,6 +31,7 @@ class Evalalfworld(BaseTask):
                  agent_name='agent_name',
                  max_num_steps=30,
                  num_exams=134,
+                 start_idx=0,
                  init_prompt_path='prompts/alfworld_base.json',
                  agent_config=None,
                  env_config=None,
@@ -52,6 +53,7 @@ class Evalalfworld(BaseTask):
         self.env_cfg = env_config
         self.max_num_steps = max_num_steps
         self.num_exams = num_exams
+        self.start_idx = start_idx
         
         self.baseline_dir = baseline_dir
         
@@ -148,10 +150,17 @@ class Evalalfworld(BaseTask):
         grounding_accs = []
         srs = []
         difficulties = []
+        
+        # Skip earlier environments so evaluation starts from start_idx.
+        for _ in range(self.start_idx):
+            self.env.reset()
 
         for id in range(self.num_exams):
 
+            example_id = self.start_idx + id
+
             ob, info = self.env.reset()
+
             ob = '\n'.join(ob[0].split('\n\n')[1:])
             name = '/'.join(info['extra.gamefile'][0].split('/')[-3:-1])
             #sub_goal = selected_obs[name]
@@ -160,7 +169,7 @@ class Evalalfworld(BaseTask):
             for i, (k, v) in enumerate(prefixes.items()):
                 if name.startswith(k):
                     examples = "".join(self.prompts['examples'][v])
-                    score, is_done, grounding_acc, score_change_record, steps = self.evaluate_env(ob=ob, examples=examples, index=id)
+                    score, is_done, grounding_acc, score_change_record, steps = self.evaluate_env(ob=ob, examples=examples, index=example_id)
                     if is_done:
                         srs.append(1.0)
                     else:
@@ -169,7 +178,7 @@ class Evalalfworld(BaseTask):
                     grounding_accs.append(grounding_acc)
                     score_state_records.append(score_change_record)
                     #print(f"the {i}th task: reward: {score}")
-                    logger.finish("Example {} | Success: {} , Progress Rate: {} , Steps: {}\n".format(id, is_done, score, steps))
+                    logger.finish("Example {} | Success: {} , Progress Rate: {} , Steps: {}\n".format(example_id, is_done, score, steps))
 
         sr = sum(srs) * 1.0 / len(srs)
         pr = sum(scores) * 1.0 / len(scores)
@@ -215,12 +224,14 @@ class Evalalfworld(BaseTask):
         baseline_dir = run_config.get("baseline_dir", "data/baseline_results")
         # wandb = run_config.get("wandb", False)
         num_exams = run_config.get("num_exam", 134)
+        start_idx = run_config.get("start_idx", 0)
         log_path = run_config.get("log_path", None)
         return cls(
                    llm_config=llm_config,
                    agent_name=agent_name,
                    max_num_steps=max_num_steps,
                    num_exams=num_exams,
+                   start_idx=start_idx,
                    init_prompt_path=init_prompt_path,
                    agent_config=agent_config,
                    env_config=env_config,

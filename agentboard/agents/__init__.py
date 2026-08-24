@@ -1,8 +1,9 @@
 from .vanilla_agent import VanillaAgent
 from .react_agent import ReactAgent
 from common.registry import registry
+from .skill_agent import SkillAgent
 
-__all__ = ["VanillaAgent", "ReactAgent"]
+__all__ = ["VanillaAgent", "ReactAgent", "SkillAgent"]
 
 
 def load_agent(name, config, llm_model):

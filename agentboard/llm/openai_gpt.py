@@ -69,7 +69,7 @@ class OPENAI_GPT:
             try:
                 return True, self.llm_inference(prompt) # return success, completion
             except Exception as e:
-                print(f"Error on attempt {attempt + 1}")
+                print(f"Error on attempt {attempt + 1}: {repr(e)}")
                 if attempt < self.max_retry_iters - 1:  # If not the last attempt
                     time.sleep(self.retry_delays)  # Wait before retrying
 

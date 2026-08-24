@@ -1,0 +1,46 @@
+{
+  "clean_then_place": {
+    "description": "Clean a target object and then place it in or on the requested destination.",
+    "procedure": [
+      "Systematically search for the target object. Visit unexplored locations one by one. If a cabinet or drawer is closed, open it before deciding the target is not there. Do not repeatedly visit a location that has already been checked unless there is a reason to return.",
+      "If the current observation shows the target object in or on the current location, the NEXT action should be 'take <target object> from <current location>'. For example, after seeing 'soapbar 1' on 'countertop 1', use 'take soapbar 1 from countertop 1'. Do not examine the target or leave the location before picking it up.",
+      "Go to a sinkbasin while keeping the target object in inventory.",
+      "If you are holding the target object and the current location is a sinkbasin, the NEXT action should be 'clean <target object> with <current sinkbasin>'. For example, when holding 'soapbar 4' at 'sinkbasin 1', use 'clean soapbar 4 with sinkbasin 1'. Do not go to the same sinkbasin again or leave before attempting the clean action.",
+      "After the object is clean, go to the requested destination.",
+      "Place the cleaned target object at the destination."
+    ],
+    "state_constraints": [
+      "Keep operating on the same target object instance.",
+      "Do not switch to another object of the same type unless necessary.",
+      "The target object must be cleaned before final placement."
+    ],
+    "recovery_rules": [
+      "If an action returns 'Nothing happens', do not repeat the same action immediately.",
+      "After 'Nothing happens', inspect the observation and use 'check valid actions' when the next valid action is unclear.",
+      "If the intended operation appears in the valid actions, copy its exact action syntax.",
+      "If the current observation says that a cabinet or drawer is closed, the NEXT action should be 'open <that exact container>'. For example, after 'The cabinet 2 is closed.', use 'open cabinet 2'. Do not use 'go to cabinet 2' again."
+    ]
+  },
+  "micro_skills": {
+    "open_closed_container": {
+      "when": "The latest observation says that the current cabinet or drawer is closed.",
+      "instruction": "Open that exact container next. Do not go to the same container again."
+    },
+    "pick_target": {
+      "when": "The latest observation shows the target object from the goal at the current location.",
+      "instruction": "Take that exact target object from the current location next. Do not examine it or leave before taking it."
+    },
+    "clean_target_at_sink": {
+      "when": "The target object is in inventory and the agent is currently at a sinkbasin.",
+      "instruction": "Clean that exact target object with the current sinkbasin next. Use the exact ALFWorld syntax: clean <target object> with <sinkbasin>."
+    },
+    "search_for_target": {
+      "when": "The target object is not currently in the agent's inventory and has not been observed in the current location.",
+      "instruction": "Search the current location for the target object. If found, pick it up immediately.",
+      "failure_notes": [
+        "The agent repeatedly searched without finding the target and later performed irrelevant actions.",
+        "The agent picked up an unrelated object instead of continuing to focus on the target."
+      ]
+    }
+  }
+}

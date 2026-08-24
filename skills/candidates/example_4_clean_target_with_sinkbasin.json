@@ -1,0 +1,12 @@
+{
+  "source_example_id": 4,
+  "skill": {
+    "name": "clean_target_with_sinkbasin",
+    "task_family": "pick_clean_then_place",
+    "condition": "The target is in inventory and the agent is currently at a sinkbasin.",
+    "instruction": "Clean the <target> with the sinkbasin.",
+    "failure_notes": [
+      "If the action 'clean <target> using sinkbasin' fails, ensure to use 'clean <target> with sinkbasin' instead."
+    ]
+  }
+}

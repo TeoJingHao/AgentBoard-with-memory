@@ -1,3 +1,227 @@
+# AgentBoard with Trajectory-Based Skill Memory
+
+This repository extends **AgentBoard** with a lightweight trajectory-based skill memory prototype for **ALFWorld**.
+
+The goal is to allow an agent to reuse knowledge across tasks, instead of relying only on the interaction history of the current episode.
+
+V1 focuses on extracting, updating, validating, and invoking reusable micro-skills from previous agent trajectories.
+
+## Overview
+
+The V1 pipeline is:
+
+```text
+Past trajectories
+      |
+      +--> successful / corrective evidence
+      |         |
+      |         v
+      |   micro-skill extraction
+      |
+      +--> failed trajectory
+                |
+                v
+         failure reflection
+                |
+                v
+          skill candidate
+                |
+                v
+        ADD / MODIFY / KEEP
+                |
+                v
+        candidate skill library
+                |
+                v
+       state-aware invocation
+                |
+                v
+          validation gate
+          /             \
+      ACCEPT           REJECT
+        |                |
+ active library     keep old library
+```
+
+## Main Components
+### 1. SkillAgent
+
+SkillAgent extends AgentBoard's VanillaAgent.
+
+It keeps the original episode memory while adding a persistent micro-skill library that can be reused across different ALFWorld tasks.
+
+Relevant skills are inserted into the prompt according to the current environment state.
+
+### 2. Micro-Skill Extraction
+
+Previous ALFWorld trajectories can be converted into reusable micro-skill candidates.
+
+The extractor only produces a positive skill when the trajectory contains sufficient evidence for a correct reusable behavior.
+
+For unsuccessful trajectories without successful corrective evidence, the extractor returns skip instead of learning directly from failed actions.
+
+### 3. Failure Reflection
+
+Pure failure trajectories are handled separately.
+
+The failure reflector identifies reusable failure patterns and proposes missing capabilities without treating failed actions as correct demonstrations.
+
+Deterministic failure signals are also extracted from trajectories, such as:
+
+whether the target object was observed;
+whether the target object was picked up;
+whether irrelevant objects were picked up;
+repeated check valid actions loops;
+whether any task progress was made.
+
+### 4. Skill Update
+
+New skill proposals are compared with the current skill library.
+
+The update module supports:
+
+ADD: introduce a new skill;
+MODIFY: improve an existing skill;
+KEEP: reject a redundant update.
+
+Candidate libraries are created separately from the active library so that experimental updates do not directly overwrite validated skills.
+
+### 5. State-Aware Skill Invocation
+
+Several stable micro-skills use deterministic state matchers.
+
+For newly learned skills that do not have hard-coded state rules, SkillAgent uses a generic LLM-based selector to decide whether one of them is applicable to the current state.
+
+This allows newly generated skills to be considered without manually adding a new elif branch for every skill.
+
+### 6. Validation Gate
+
+Automatically generated skills are not trusted immediately.
+
+A candidate skill library must first be evaluated against the current active library.
+
+The validation score is compared lexicographically using:
+Success Rate > Progress Rate > Grounding Accuracy
+
+A candidate is accepted only when it is strictly better than the current active library.
+
+Example: Rejecting a Harmful Learned Skill
+
+A failed ALFWorld trajectory produced a new candidate skill named search_for_target.
+
+The complete pipeline worked correctly:
+
+## failed trajectory
+→ failure reflection
+→ search_for_target candidate
+→ ADD decision
+→ candidate library
+→ generic selector invocation
+
+However, the learned instruction encouraged the agent to generate unsupported actions such as:
+
+search countertop 1
+
+This reduced action grounding quality.
+
+Validation on a separate ALFWorld example produced:
+
+Library	Success Rate	Progress Rate	Grounding Accuracy
+Active library	0.00	0.50	0.633
+Candidate library	0.00	0.50	0.233
+
+Therefore, the validation gate rejected the learned skill and kept the existing active library unchanged.
+
+This demonstrates why automatically generated skills require validation before being added to persistent memory.
+
+## Held-Out Evaluation
+
+The final V1 evaluation compares:
+
+VanillaAgent: standard AgentBoard agent without persistent skill memory;
+SkillAgent: the same base agent augmented with the active skill library.
+
+Five held-out pick_clean_then_place ALFWorld examples were used:
+
+10, 17, 20, 23, 78
+
+These examples were not used for skill extraction, failure reflection, or validation.
+
+Aggregate Results
+Metric	VanillaAgent	SkillAgent
+Success Rate	0.000	0.000
+Average Progress Rate	0.250	0.300
+Grounding Accuracy	0.780	0.833
+
+The skill-enhanced agent improved average progress rate from 0.25 to 0.30 and grounding accuracy from 0.780 to 0.833.
+
+Full-task success rate remained unchanged.
+
+These results suggest that the current state-aware micro-skills improve local action quality and task progress, but the skill coverage is not yet sufficient for reliable long-horizon task completion.
+
+## Reproduce V1 Experiments
+
+The held-out evaluation uses ALFWorld examples:
+
+```text
+10, 17, 20, 23, 78
+
+Run the VanillaAgent baseline with:
+python agentboard/eval_main.py \
+  --cfg-path eval_configs/main_results_alfworld_final_baseline.yaml \
+  --tasks alfworld \
+  --model gpt-4o-mini
+
+  Run the skill-enhanced agent with:
+  python agentboard/eval_main.py \
+  --cfg-path eval_configs/main_results_alfworld_final_skill.yaml \
+  --tasks alfworld \
+  --model gpt-4o-mini
+
+The provided configs default to start_idx: 10 and num_exam: 1.
+
+To reproduce the full five-example evaluation, change start_idx in both configs to each of:
+10
+17
+20
+23
+78
+
+and run the baseline and skill-enhanced agent under the same setting.
+```
+## Current Limitations
+
+V1 is intentionally lightweight.
+
+The current active skill library does not yet cover the complete ALFWorld task lifecycle. Important missing capabilities include:
+
+systematic target-object search;
+robust exploration;
+post-transformation planning;
+destination navigation;
+final object placement;
+recovery from repeated failed actions.
+
+The generic selector also introduces an additional LLM call when deterministic state matchers do not apply.
+
+Main Added Files
+agentboard/
+├── agents/
+│   └── skill_agent.py
+│
+└── skill_learning/
+    ├── micro_skill_extractor.py
+    ├── failure_reflector.py
+    └── validation_gate.py
+
+
+skills/
+├── alfworld_skills.json
+└── candidates/
+    ├── example_4_clean_target_with_sinkbasin.json
+    └── alfworld_skills_search_candidate.json
+
+The original AgentBoard documentation is preserved below.
 <div align="center">
 <img src="./assets/agentboard.png" style="width: 20%;height: 10%">
 <h1> AgentBoard: An Analytical Evaluation Board of Multi-turn LLM Agents </h1>
