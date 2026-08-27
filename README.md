@@ -1,253 +1,504 @@
 # AgentBoard with Trajectory-Based Skill Memory
 
-This repository extends **AgentBoard** with a lightweight trajectory-based skill memory prototype for **ALFWorld**.
+This repository extends **AgentBoard** with trajectory-based reusable skill memory for **ALFWorld**.
 
-The goal is to allow an agent to reuse knowledge across tasks, instead of relying only on the interaction history of the current episode.
+The project was developed in two stages:
 
-V1 focuses on extracting, updating, validating, and invoking reusable micro-skills from previous agent trajectories.
+- **V1:** trajectory-based skill extraction, failure reflection, ADD / MODIFY / KEEP updates, state-aware invocation, and validation-before-activation.
+- **V2:** structured preconditions, trajectory grounding, self-validating repair, runtime state reconstruction, parameter grounding, and constrained execution for uniquely resolvable actions.
+
+---
 
 ## Overview
 
-The V1 pipeline is:
+### V1
 
-```text
+V1 adds persistent cross-task micro-skills on top of AgentBoard's `VanillaAgent`.
+
+~~~text
 Past trajectories
       |
-      +--> successful / corrective evidence
-      |         |
-      |         v
-      |   micro-skill extraction
+      +--> successful evidence --> skill extraction
       |
-      +--> failed trajectory
-                |
-                v
-         failure reflection
-                |
-                v
-          skill candidate
-                |
-                v
-        ADD / MODIFY / KEEP
-                |
-                v
-        candidate skill library
-                |
-                v
-       state-aware invocation
-                |
-                v
-          validation gate
-          /             \
-      ACCEPT           REJECT
-        |                |
- active library     keep old library
-```
+      +--> failed trajectory --> failure reflection
+                                |
+                                v
+                          skill candidate
+                                |
+                                v
+                       ADD / MODIFY / KEEP
+                                |
+                                v
+                       candidate library
+                                |
+                                v
+                      state-aware invocation
+                                |
+                                v
+                         validation gate
+                         /             \
+                     ACCEPT           REJECT
+                       |                |
+                active library     keep old library
+~~~
 
-## Main Components
-### 1. SkillAgent
+V1 showed that persistent skills can improve local progress and action grounding, but free-text skill conditions and soft prompt-level guidance were not sufficient for reliable long-horizon execution.
 
-SkillAgent extends AgentBoard's VanillaAgent.
+### V2
 
-It keeps the original episode memory while adding a persistent micro-skill library that can be reused across different ALFWorld tasks.
+V2 extends the system into **trajectory-grounded structured skill memory**.
 
-Relevant skills are inserted into the prompt according to the current environment state.
+~~~text
+Trajectory
+   |
+   +--> success --> grounded skill extraction
+   |
+   +--> failure --> grounded failure reflection
+                          |
+                          v
+                  candidate micro-skill
+                          |
+                          v
+               state consistency check
+                          +
+                action grounding check
+                          |
+                    invalid?
+                  /          \
+                yes           no
+                 |             |
+                 v             |
+            bounded repair     |
+                 |             |
+                 +-------------+
+                          |
+                          v
+                ADD / MODIFY / KEEP
+                          |
+                          v
+                 candidate library
+                          |
+                          v
+                validation before
+                    activation
+                          |
+                          v
+                runtime state-aware
+                     retrieval
+                          |
+                          v
+                parameter grounding
+                          |
+                          v
+              constrained execution
+              when action is uniquely
+                    resolvable
+~~~
 
-### 2. Micro-Skill Extraction
+The central V2 observation is:
 
-Previous ALFWorld trajectories can be converted into reusable micro-skill candidates.
+> **Retrieving the correct skill does not guarantee correct execution.**
 
-The extractor only produces a positive skill when the trajectory contains sufficient evidence for a correct reusable behavior.
+A reusable skill must also have state preconditions grounded in trajectory evidence and, when possible, be grounded to concrete executable actions at runtime.
 
-For unsuccessful trajectories without successful corrective evidence, the extractor returns skip instead of learning directly from failed actions.
+---
 
-### 3. Failure Reflection
+## Main V2 Components
 
-Pure failure trajectories are handled separately.
+### 1. Structured Skill Preconditions
 
-The failure reflector identifies reusable failure patterns and proposes missing capabilities without treating failed actions as correct demonstrations.
+V2 skills can contain machine-checkable `state_requirements`.
 
-Deterministic failure signals are also extracted from trajectories, such as:
+Example:
 
-whether the target object was observed;
-whether the target object was picked up;
-whether irrelevant objects were picked up;
-repeated check valid actions loops;
-whether any task progress was made.
+~~~json
+{
+  "name": "clean_target_with_sinkbasin",
+  "condition": "the target object is in inventory and the agent is currently at a sinkbasin",
+  "state_requirements": {
+    "target_in_inventory": true,
+    "at_sinkbasin": true
+  },
+  "instruction": "clean <target> with <sinkbasin>"
+}
+~~~
 
-### 4. Skill Update
+Structured state is used as the source of truth for runtime compatibility checks.
 
-New skill proposals are compared with the current skill library.
+### 2. Trajectory-Grounded Extraction
 
-The update module supports:
+LLM-generated preconditions are not trusted directly.
 
-ADD: introduce a new skill;
-MODIFY: improve an existing skill;
-KEEP: reject a redundant update.
+For successful trajectories, V2 reconstructs the state immediately before a successful action and compares it with the proposed requirements.
 
-Candidate libraries are created separately from the active library so that experimental updates do not directly overwrite validated skills.
+For example, an LLM-proposed cleaning skill initially claimed:
 
-### 5. State-Aware Skill Invocation
+~~~text
+target_visible = true
+at_sinkbasin = true
+~~~
 
-Several stable micro-skills use deterministic state matchers.
+Trajectory evidence showed that the target was already held and was no longer visible in the environment.
 
-For newly learned skills that do not have hard-coded state rules, SkillAgent uses a generic LLM-based selector to decide whether one of them is applicable to the current state.
+The grounded state became:
 
-This allows newly generated skills to be considered without manually adding a new elif branch for every skill.
+~~~text
+target_in_inventory = true
+at_sinkbasin = true
+~~~
 
-### 6. Validation Gate
+The natural-language condition is then regenerated from the corrected structured state.
 
-Automatically generated skills are not trusted immediately.
+### 3. Grounded Failure Reflection
 
-A candidate skill library must first be evaluated against the current active library.
+Failed trajectories are handled separately from successful demonstrations.
 
-The validation score is compared lexicographically using:
-Success Rate > Progress Rate > Grounding Accuracy
+Deterministic signals include:
 
-A candidate is accepted only when it is strictly better than the current active library.
+- whether the target was observed;
+- whether the target was picked up;
+- whether irrelevant objects were picked up;
+- repeated failed or help-query actions;
+- whether task progress was made.
 
-Example: Rejecting a Harmful Learned Skill
+These signals are used to reconcile LLM-proposed failure-derived skill conditions.
 
-A failed ALFWorld trajectory produced a new candidate skill named search_for_target.
+### 4. Instruction Consistency
 
-The complete pipeline worked correctly:
+The first executable action of a skill must be compatible with the current structured state.
 
-## failed trajectory
-→ failure reflection
-→ search_for_target candidate
-→ ADD decision
-→ candidate library
-→ generic selector invocation
+Example:
 
-However, the learned instruction encouraged the agent to generate unsupported actions such as:
+~~~text
+state:
+target_visible = false
 
+instruction:
+take <target>
+~~~
+
+This is inconsistent because `take` requires a visible target.
+
+### 5. Action Grounding
+
+Generated instructions are checked for known unsupported pseudo-actions such as:
+
+~~~text
+search ...
+find ...
+look for ...
+inspect ...
+~~~
+
+This was motivated by an early learned skill that generated the invalid ALFWorld action:
+
+~~~text
 search countertop 1
+~~~
 
-This reduced action grounding quality.
+### 6. Validation-Guided Bounded Repair
 
-Validation on a separate ALFWorld example produced:
+If a candidate fails state-consistency or action-grounding checks, V2 performs bounded repair.
 
-Library	Success Rate	Progress Rate	Grounding Accuracy
-Active library	0.00	0.50	0.633
-Candidate library	0.00	0.50	0.233
+The grounded structured state is preserved while the instruction is repaired and revalidated.
 
-Therefore, the validation gate rejected the learned skill and kept the existing active library unchanged.
+### 7. Unified Trajectory Skill Learner
 
-This demonstrates why automatically generated skills require validation before being added to persistent memory.
+`trajectory_skill_learner.py` unifies both learning paths:
 
-## Held-Out Evaluation
+~~~text
+trajectory
+   |
+   +--> success --> grounded extraction
+   |
+   +--> failure --> self-validating failure pipeline
+                          |
+                          v
+                       candidate
+                          |
+                          v
+                 ADD / MODIFY / KEEP
+~~~
 
-The final V1 evaluation compares:
+Candidate libraries are created separately from the active library.
 
-VanillaAgent: standard AgentBoard agent without persistent skill memory;
-SkillAgent: the same base agent augmented with the active skill library.
+LLM-generated `MODIFY` results are also revalidated before use.
 
-Five held-out pick_clean_then_place ALFWorld examples were used:
+### 8. Runtime State Reconstruction
 
+`SkillAgent` reconstructs lightweight runtime state from episode memory.
+
+Tracked information includes:
+
+- target in inventory;
+- target visibility;
+- current location;
+- whether the agent is at a sinkbasin;
+- whether the current container is closed;
+- whether the held target has already been cleaned.
+
+Helper observations such as `check valid actions` and `inventory` do not overwrite the latest meaningful world observation.
+
+`Nothing happens` is also treated as state-neutral so that known world state is not erased after a failed action.
+
+### 9. Parameter Grounding and Constrained Execution
+
+Abstract skill parameters are grounded to concrete environment entities.
+
+For example:
+
+~~~text
+go to <sinkbasin>
+~~~
+
+can become:
+
+~~~text
+go to sinkbasin 1
+~~~
+
+When a retrieved skill resolves to one unambiguous executable action, V2 can execute it directly rather than asking the LLM to reinterpret the skill.
+
+The current implementation uses this conservatively for actions such as:
+
+~~~text
+go to sinkbasin 1
+clean plate 1 with sinkbasin 1
+~~~
+
+Other task decisions remain under normal LLM control.
+
+---
+
+## V1 Evaluation
+
+The original V1 held-out set contained:
+
+~~~text
 10, 17, 20, 23, 78
+~~~
 
-These examples were not used for skill extraction, failure reflection, or validation.
+| Metric | VanillaAgent | V1 SkillAgent |
+|---|---:|---:|
+| Success Rate | 0.000 | 0.000 |
+| Average Progress Rate | 0.250 | 0.300 |
+| Grounding Accuracy | 0.780 | 0.833 |
 
-Aggregate Results
-Metric	VanillaAgent	SkillAgent
-Success Rate	0.000	0.000
-Average Progress Rate	0.250	0.300
-Grounding Accuracy	0.780	0.833
+V1 improved progress and grounding but did not improve full-task success.
 
-The skill-enhanced agent improved average progress rate from 0.25 to 0.30 and grounding accuracy from 0.780 to 0.833.
+---
 
-Full-task success rate remained unchanged.
+## V2 Frozen Regression Evaluation
 
-These results suggest that the current state-aware micro-skills improve local action quality and task progress, but the skill coverage is not yet sufficient for reliable long-horizon task completion.
+The V2 regression set was frozen as:
 
-## Reproduce V1 Experiments
+~~~text
+91, 92, 18, 76, 107
+~~~
 
-The held-out evaluation uses ALFWorld examples:
+These examples were observed during V2 development, so the results should be interpreted as **regression evidence rather than an unbiased fresh held-out generalization result**.
 
-```text
-10, 17, 20, 23, 78
+### Aggregate Results
 
-Run the VanillaAgent baseline with:
+| Metric | V1 Library + State-Gate Control | Final V2 |
+|---|---:|---:|
+| Success Rate | 0.20 | **0.80** |
+| Average Progress Rate | 0.65 | **0.85** |
+| Grounding Accuracy | 0.7568 | **0.8956** |
+
+### Final V2 Per-Example Results
+
+| Example | Success | Progress Rate | Grounding Accuracy | Steps |
+|---|---:|---:|---:|---:|
+| 91 | 1 | 1.00 | 0.9444 | 17 |
+| 92 | 1 | 1.00 | 1.0000 | 14 |
+| 18 | 1 | 1.00 | 1.0000 | 9 |
+| 76 | 0 | 0.25 | 0.5333 | 29 |
+| 107 | 1 | 1.00 | 1.0000 | 7 |
+| **Average** | **0.80** | **0.85** | **0.8956** | — |
+
+Four of the five frozen regression examples reached full success.
+
+Example 76 remains unresolved.
+
+---
+
+## Failure Analysis: Repeated Cleaning Loop
+
+During development, Example 18 exposed an important runtime-state bug.
+
+After deterministic cleaning was introduced, the agent successfully reached:
+
+~~~text
+Progress Rate = 0.75
+Grounding Accuracy = 1.0
+~~~
+
+but repeatedly executed:
+
+~~~text
+clean soapbar 1 with sinkbasin 2
+~~~
+
+until the step limit.
+
+The action itself was correct. The runtime state simply did not remember that the target had already been cleaned.
+
+After cleaned-target tracking was added, the trajectory became:
+
+~~~text
+pick target
+ go to sink
+ clean target
+ mark target as cleaned
+ return control to LLM
+ navigate to destination
+ put target
+~~~
+
+Example 18 then completed in **9 steps** with:
+
+~~~text
+Success Rate = 1.0
+Progress Rate = 1.0
+Grounding Accuracy = 1.0
+~~~
+
+This demonstrates that reusable skills require explicit state-transition tracking in addition to retrieval.
+
+---
+
+## Reproduce V1
+
+Run the VanillaAgent baseline:
+
+~~~bash
 python agentboard/eval_main.py \
   --cfg-path eval_configs/main_results_alfworld_final_baseline.yaml \
   --tasks alfworld \
   --model gpt-4o-mini
+~~~
 
-  Run the skill-enhanced agent with:
-  python agentboard/eval_main.py \
+Run V1 SkillAgent:
+
+~~~bash
+python agentboard/eval_main.py \
   --cfg-path eval_configs/main_results_alfworld_final_skill.yaml \
   --tasks alfworld \
   --model gpt-4o-mini
+~~~
 
-The provided configs default to start_idx: 10 and num_exam: 1.
+The V1 held-out example IDs are:
 
-To reproduce the full five-example evaluation, change start_idx in both configs to each of:
-10
-17
-20
-23
-78
+~~~text
+10, 17, 20, 23, 78
+~~~
 
-and run the baseline and skill-enhanced agent under the same setting.
-```
-## Current Limitations
+---
 
-V1 is intentionally lightweight.
+## Reproduce V2 Regression Runs
 
-The current active skill library does not yet cover the complete ALFWorld task lifecycle. Important missing capabilities include:
+Final V2 skill library:
 
-systematic target-object search;
-robust exploration;
-post-transformation planning;
-destination navigation;
-final object placement;
-recovery from repeated failed actions.
+~~~text
+skills/alfworld_skills_v2.json
+~~~
 
-The generic selector also introduces an additional LLM call when deterministic state matchers do not apply.
+Release configs:
 
-Main Added Files
+~~~text
+eval_configs/main_results_alfworld_v2_release_ex91.yaml
+eval_configs/main_results_alfworld_v2_release_ex92.yaml
+eval_configs/main_results_alfworld_v2_release_ex18.yaml
+eval_configs/main_results_alfworld_v2_release_ex76.yaml
+eval_configs/main_results_alfworld_v2_release_ex107.yaml
+~~~
+
+Run all five:
+
+~~~bash
+for ex in 91 92 18 76 107; do
+  python agentboard/eval_main.py \
+    --cfg-path eval_configs/main_results_alfworld_v2_release_ex${ex}.yaml \
+    --tasks alfworld \
+    --model gpt-4o-mini
+done
+~~~
+
+A general V2 config is also provided:
+
+~~~text
+eval_configs/main_results_alfworld_final_skill_v2.yaml
+~~~
+
+---
+
+## Main Added Files
+
+~~~text
 agentboard/
-├── agents/
-│   └── skill_agent.py
-│
-└── skill_learning/
+ agents/
+   └── skill_agent.py
+
+ skill_learning/
     ├── micro_skill_extractor.py
     ├── failure_reflector.py
+    ├── failure_skill_pipeline.py
+    ├── instruction_consistency.py
+    ├── instruction_grounding.py
+    ├── repair_workflow.py
+    ├── skill_normalization.py
+    ├── skill_repair.py
+    ├── skill_state.py
+    ├── state_grounding.py
+    ├── trajectory_skill_learner.py
+    ├── trajectory_state.py
     └── validation_gate.py
 
-
 skills/
-├── alfworld_skills.json
-└── candidates/
-    ├── example_4_clean_target_with_sinkbasin.json
-    └── alfworld_skills_search_candidate.json
+ alfworld_skills.json
+ alfworld_skills_v2.json
+~~~
 
-The original AgentBoard documentation is preserved below.
-<div align="center">
-<img src="./assets/agentboard.png" style="width: 20%;height: 10%">
-<h1> AgentBoard: An Analytical Evaluation Board of Multi-turn LLM Agents </h1>
-</div>
+---
 
-<div align="center">
+## Current Limitations
 
-![Data License](https://img.shields.io/badge/Data%20License-GPL--2.0-blue.svg)
-![Code License](https://img.shields.io/badge/Code%20License-Apache--2.0-blue.svg)
-![Python 3.8+](https://img.shields.io/badge/python-3.8.13-blue.svg)
-[![slack badge](https://img.shields.io/badge/Slack-Join-blueviolet?logo=slack&amp)](https://join.slack.com/t/agentboard/shared_invite/zt-28ks1f1er-DzpwLKa41p_RArKnu2yimA)
+The current implementation remains a research prototype.
 
-</div>
+Important limitations include:
 
-<div align="center">
-  <!-- <a href="#model">Model</a> • -->
-  🌐 <a href="https://hkust-nlp.github.io/agentboard">Website</a> |
-  🏆 <a href="https://hkust-nlp.github.io/agentboard/static/leaderboard.html">Leaderboard</a> |
-  📚 <a href="https://huggingface.co/datasets/hkust-nlp/agentboard">Data</a> |
-  📃 <a href="https://arxiv.org/abs/2401.13178">Paper</a> |
-  📊 <a href="https://wandb.ai/agentboard/llm-agent-eval-gpt-35-turbo-all/reports/Using-Wandb-to-Launch-AgentBoard--Vmlldzo2MTg1Njc4">Panel</a>
+- evaluation focuses on a small number of `pick_clean_then_place` ALFWorld tasks;
+- the V2 regression set is not a fresh unbiased held-out benchmark;
+- Example 76 remains unsolved;
+- constrained execution covers only a small set of uniquely groundable actions;
+- destination navigation and final placement are still largely handled by the base LLM;
+- not every useful ALFWorld state predicate is represented in the shared structured schema;
+- generic semantic skill selection may require an additional LLM call;
+- broader task families and larger-scale evaluation remain future work.
 
-</div>
+The results demonstrate a working trajectory-grounded skill-memory architecture, not complete ALFWorld mastery.
 
+---
 
+## Project Summary
 
+V1 showed that persistent micro-skills can improve local progress and grounding.
+
+V2 showed that robust skill reuse additionally requires:
+
+~~~text
+trajectory-grounded preconditions
+ instruction validation
+ bounded repair
+ runtime state tracking
+ parameter grounding
+ constrained execution when the next action is unambiguous
+~~~
+
+The final V2 prototype improves success, progress, and grounding on the frozen regression set while preserving validation-before-activation for learned persistent memory.
+
+---
 
 ## What's New
 - **[2024.01.15]** 📣 AgentBoard is released.

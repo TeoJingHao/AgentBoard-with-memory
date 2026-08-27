@@ -3,6 +3,11 @@ import json
 import os
 import openai
 from dotenv import load_dotenv
+from agentboard.skill_learning.skill_state import (
+    validate_state_requirements,
+    render_state_condition,
+)
+from agentboard.skill_learning.skill_normalization import generalize_instance_ids
 import re
 
 load_dotenv()
@@ -12,8 +17,10 @@ class FailureReflection(TypedDict):
     failure_pattern: str
     proposed_skill_name: str
     proposed_condition: str
+    proposed_state_requirements: dict
     proposed_instruction: str
     evidence: List[str]
+
 
 FAILURE_REFLECTION_PROMPT = """
 You are analyzing a failed ALFWorld trajectory to identify a reusable failure pattern
@@ -58,12 +65,24 @@ Rules:
   interacting with irrelevant objects, or abandoning target search, even when
   they do not support a new environment-specific action rule.
 
+- Express machine-checkable preconditions in "proposed_state_requirements".
+- Supported keys are ONLY:
+  "target_in_inventory",
+  "target_visible",
+  "at_sinkbasin",
+  and "current_container_closed".
+- Values must be true or false.
+- Include only requirements justified by the proposed condition.
+- Use an empty object {} if neither supported requirement applies.
+- Do not invent additional state requirement keys.
+
 Return ONLY valid JSON in exactly this format:
 
 {
   "failure_pattern": "Reusable description of the missing capability or behavioral failure.",
   "proposed_skill_name": "Generic name for the skill that could address this failure.",
   "proposed_condition": "Observable or tracked state in which this skill should become applicable.",
+  "proposed_state_requirements": {},
   "proposed_instruction": "Reusable behavior that should address the diagnosed failure without inventing unsupported environment mechanics.",
   "evidence": [
     "Concrete trajectory evidence.",
@@ -121,6 +140,7 @@ def parse_failure_reflection_response(text: str) -> FailureReflection:
         "failure_pattern",
         "proposed_skill_name",
         "proposed_condition",
+        "proposed_state_requirements",
         "proposed_instruction",
         "evidence",
     ]
@@ -131,6 +151,21 @@ def parse_failure_reflection_response(text: str) -> FailureReflection:
 
     if not isinstance(data["evidence"], list):
         raise ValueError("evidence must be a list")
+
+    validate_state_requirements(
+        data["proposed_state_requirements"]
+    )
+
+    data["proposed_condition"] = generalize_instance_ids(
+        data["proposed_condition"]
+    )
+    data["proposed_instruction"] = generalize_instance_ids(
+        data["proposed_instruction"]
+    )
+    data["evidence"] = [
+        generalize_instance_ids(note)
+        for note in data["evidence"]
+    ]
 
     return data
 
@@ -158,7 +193,12 @@ def reflect_failure(
 
     text = response["choices"][0]["message"]["content"]
 
-    return parse_failure_reflection_response(text)
+    reflection = parse_failure_reflection_response(text)
+
+    return reconcile_failure_state_requirements(
+        item,
+        reflection,
+    )
 
 def derive_failure_signals(item):
     goal = item["goal"].lower()
@@ -244,8 +284,52 @@ def reflection_to_micro_skill_candidate(
         "name": reflection["proposed_skill_name"],
         "task_family": task_family,
         "condition": reflection["proposed_condition"],
+        "state_requirements": reflection["proposed_state_requirements"],
         "instruction": reflection["proposed_instruction"],
         "failure_notes": reflection["evidence"],
     }
 
 
+
+
+def reconcile_failure_state_requirements(
+    item,
+    reflection: FailureReflection,
+) -> FailureReflection:
+    """
+    Ground failure-derived structured requirements using deterministic
+    trajectory signals.
+
+    Unlike successful extraction, failed trajectories may not contain a
+    positive corrective action. We therefore only override requirements
+    when the trajectory provides strong negative/positive evidence.
+    """
+    signals = derive_failure_signals(item)
+
+    proposed = dict(
+        reflection.get(
+            "proposed_state_requirements",
+            {},
+        )
+    )
+
+    grounded = dict(proposed)
+
+    # If the target was never observed anywhere in the trajectory,
+    # target_visible=True is unsupported and target_visible=False
+    # is strongly supported for this failure pattern.
+    if signals["target_observed"] is False:
+        grounded["target_visible"] = False
+
+    # If the target was never picked up, the trajectory supports
+    # target_in_inventory=False for the missing-target failure pattern.
+    if signals["target_picked"] is False:
+        grounded["target_in_inventory"] = False
+
+    reconciled = dict(reflection)
+    reconciled["proposed_state_requirements"] = grounded
+    reconciled["proposed_condition"] = render_state_condition(
+        grounded
+    )
+
+    return reconciled

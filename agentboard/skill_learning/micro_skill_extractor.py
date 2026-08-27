@@ -4,6 +4,9 @@ from typing import TypedDict, List
 
 import openai
 from dotenv import load_dotenv
+from agentboard.skill_learning.skill_state import validate_state_requirements
+from agentboard.skill_learning.skill_normalization import generalize_instance_ids
+from agentboard.skill_learning.state_grounding import reconcile_state_requirements
 import copy
 
 
@@ -30,6 +33,7 @@ class MicroSkillCandidate(TypedDict):
     name: str
     task_family: str
     condition: str
+    state_requirements: dict
     instruction: str
     failure_notes: List[str]
 
@@ -40,6 +44,7 @@ class SkillExtractionResult(TypedDict, total=False):
     name: str
     task_family: str
     condition: str
+    state_requirements: dict
     instruction: str
     failure_notes: List[str]
 
@@ -51,8 +56,10 @@ class SkillUpdateDecision(TypedDict):
 class ResolvedMicroSkill(TypedDict):
     name: str
     when: str
+    state_requirements: dict
     instruction: str
     failure_notes: List[str]
+
 
 MICRO_SKILL_EXTRACTION_PROMPT = """
 You are a skill extraction expert for an ALFWorld agent.
@@ -102,6 +109,16 @@ Rules:
   or "the target is visible at the current location".
 - Do not put action syntax such as "using" or "with" inside the condition.
   Action syntax belongs in the instruction or failure_notes.
+- Also express machine-checkable preconditions in "state_requirements".
+- Supported state requirement keys are ONLY:
+  "target_in_inventory",
+  "target_visible",
+  "at_sinkbasin",
+  and "current_container_closed".
+- State requirement values must be true or false.
+- Include only requirements directly supported by the condition.
+- If neither supported state is required, return an empty object {}.
+- Do not invent additional state requirement keys.
 - All output fields, including failure_notes, must be generalized.
   Do not include concrete instance IDs from the trajectory.
   Express failures using placeholders such as <target>, <container>,
@@ -116,6 +133,7 @@ If there is sufficient evidence for a reusable micro-skill, return:
   "name": "generic_micro_skill_name",
   "task_family": "task_family",
   "condition": "Observable state condition for invoking this skill.",
+  "state_requirements": {},
   "instruction": "Concrete reusable action pattern.",
   "failure_notes": [
     "Reusable failure pattern or execution constraint supported by the trajectory."
@@ -195,6 +213,12 @@ Rules:
 - Do not remove useful execution constraints or exact action syntax from the existing skill.
 - Avoid duplicated or contradictory instructions.
 - Keep the condition state-based and evaluable from observation, inventory, or tracked state.
+- Express machine-checkable preconditions in "state_requirements".
+- Supported keys are ONLY "target_in_inventory", "target_visible",
+  "at_sinkbasin", and "current_container_closed".
+- Values must be booleans.
+- Use an empty object {} if neither supported requirement applies.
+- Preserve useful structured requirements from the existing skill and candidate.
 - Generalize all concrete object instance IDs.
 - Keep the final skill concise and directly actionable.
 - Use the existing skill's name.
@@ -204,6 +228,7 @@ Return ONLY valid JSON in exactly this format:
 {
   "name": "existing_skill_name",
   "when": "Observable state condition for invoking this skill.",
+  "state_requirements": {},
   "instruction": "Merged actionable instruction.",
   "failure_notes": [
     "Reusable failure pattern or execution constraint."
@@ -293,6 +318,7 @@ def parse_micro_skill_response(text: str) -> SkillExtractionResult:
         "name",
         "task_family",
         "condition",
+        "state_requirements",
         "instruction",
         "failure_notes",
     ]
@@ -303,6 +329,24 @@ def parse_micro_skill_response(text: str) -> SkillExtractionResult:
 
     if not isinstance(data["failure_notes"], list):
         raise ValueError("failure_notes must be a list")
+
+    validate_state_requirements(data["state_requirements"])
+
+    # Deterministically remove task-specific ALFWorld instance IDs.
+    if "condition" in data:
+        data["condition"] = generalize_instance_ids(data["condition"])
+
+    if "when" in data:
+        data["when"] = generalize_instance_ids(data["when"])
+
+    data["instruction"] = generalize_instance_ids(
+        data["instruction"]
+    )
+
+    data["failure_notes"] = [
+        generalize_instance_ids(note)
+        for note in data["failure_notes"]
+    ]
 
     return data
 
@@ -332,7 +376,17 @@ def extract_micro_skill(
 
     text = response["choices"][0]["message"]["content"]
 
-    return parse_micro_skill_response(text)
+    result = parse_micro_skill_response(text)
+
+    if result["status"] == "skip":
+        return result
+
+    grounded = reconcile_state_requirements(
+        item,
+        result,
+    )
+
+    return grounded["skill"]
 
 def convert_agentboard_log(obj: dict) -> TrajectoryInput:
     """
@@ -510,6 +564,7 @@ def parse_resolved_micro_skill(text: str) -> ResolvedMicroSkill:
     required_fields = [
         "name",
         "when",
+        "state_requirements",
         "instruction",
         "failure_notes",
     ]
@@ -520,6 +575,24 @@ def parse_resolved_micro_skill(text: str) -> ResolvedMicroSkill:
 
     if not isinstance(data["failure_notes"], list):
         raise ValueError("failure_notes must be a list")
+
+    validate_state_requirements(data["state_requirements"])
+
+    # Deterministically remove task-specific ALFWorld instance IDs.
+    if "condition" in data:
+        data["condition"] = generalize_instance_ids(data["condition"])
+
+    if "when" in data:
+        data["when"] = generalize_instance_ids(data["when"])
+
+    data["instruction"] = generalize_instance_ids(
+        data["instruction"]
+    )
+
+    data["failure_notes"] = [
+        generalize_instance_ids(note)
+        for note in data["failure_notes"]
+    ]
 
     return data
 
@@ -577,11 +650,18 @@ def build_modified_library_candidate(
 
     skill_name = resolved_skill["name"]
 
-    candidate_library["micro_skills"][skill_name] = {
+    skill_entry = {
         "when": resolved_skill["when"],
         "instruction": resolved_skill["instruction"],
         "failure_notes": resolved_skill["failure_notes"],
     }
+
+    if resolved_skill.get("state_requirements") is not None:
+        skill_entry["state_requirements"] = copy.deepcopy(
+            resolved_skill["state_requirements"]
+        )
+
+    candidate_library["micro_skills"][skill_name] = skill_entry
 
     return candidate_library
 
@@ -619,10 +699,17 @@ def build_added_library_candidate(
             f"Cannot add skill '{skill_name}': skill already exists."
         )
 
-    micro_skills[skill_name] = {
+    skill_entry = {
         "when": candidate["condition"],
         "instruction": candidate["instruction"],
         "failure_notes": candidate["failure_notes"],
     }
+
+    if candidate.get("state_requirements") is not None:
+        skill_entry["state_requirements"] = copy.deepcopy(
+            candidate["state_requirements"]
+        )
+
+    micro_skills[skill_name] = skill_entry
 
     return candidate_library
